@@ -1,0 +1,7 @@
+{
+  "name": "GemGlow AI Jewellery Store",
+  "description": "An AI-powered virtual jewelry store that lets you try on exquisite pieces using your own photos, complete with animated AI reactions and a seamless, modern interface.",
+  "requestFramePermissions": [
+    "camera"
+  ]
+}

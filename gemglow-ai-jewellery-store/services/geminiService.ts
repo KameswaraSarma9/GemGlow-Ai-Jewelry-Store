@@ -1,0 +1,285 @@
+import { GoogleGenAI, Type, Modality, Chat } from '@google/genai';
+import { Jewelry, FullLookAnalysis, Recommendation } from '../types';
+import { JEWELRY_ITEMS } from '../constants';
+
+const ai = new GoogleGenAI({ apiKey: process.env.API_KEY! });
+let chat: Chat | null = null;
+
+const fileToGenerativePart = (dataUrl: string) => {
+    const parts = dataUrl.split(';base64,');
+    if (parts.length !== 2) {
+        throw new Error('Invalid data URL format');
+    }
+    const mimeType = parts[0].split(':')[1];
+    const base64Data = parts[1];
+    return {
+        inlineData: {
+            mimeType,
+            data: base64Data,
+        },
+    };
+};
+
+const urlToGenerativePart = async (url: string) => {
+    const cleanUrl = url.replace(/^https?:\/\//, '');
+    const proxiedUrl = `https://images.weserv.nl/?url=${cleanUrl}`;
+    const response = await fetch(proxiedUrl);
+    if (!response.ok) {
+        throw new Error(`Failed to fetch image from ${url} via proxy: ${response.statusText}`);
+    }
+    const blob = await response.blob();
+    const reader = new FileReader();
+
+    return new Promise<{ inlineData: { mimeType: string; data: string } }>((resolve, reject) => {
+        reader.onloadend = () => {
+            const dataUrl = reader.result as string;
+            const parts = dataUrl.split(';base64,');
+            if (parts.length !== 2) {
+                return reject(new Error('Invalid data URL format from fetched image'));
+            }
+            const mimeType = parts[0].split(':')[1] || blob.type;
+            const base64Data = parts[1];
+            resolve({
+                inlineData: {
+                    mimeType,
+                    data: base64Data,
+                },
+            });
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(blob);
+    });
+};
+
+export const initializeChat = () => {
+    chat = ai.chats.create({
+        model: 'gemini-2.5-flash',
+        config: {
+            systemInstruction: `You are Gem, a friendly and knowledgeable AI jewelry stylist for GemGlow. Your goal is to provide helpful, concise, and inspiring advice. 
+            - Answer questions about jewelry types, gemstones, cuts, and metals.
+            - Give styling recommendations for different occasions or outfits.
+            - Compare items from the store's collection.
+            - Educate users about jewelry care and cultural symbolism.
+            - Keep your responses under 100 words unless the user asks for more detail.
+            - Be encouraging and positive.
+            - CRITICAL: When you discuss one or more specific pieces of jewelry, finish your main point, then, on new lines, add special tags to show the items. The tag format is [SHOW_JEWELRY:jewelry-id].
+            - Example: 'Based on your style, I recommend the Celestial Diamond Necklace. It has a timeless elegance.
+[SHOW_JEWELRY:celestial-diamond-necklace]'
+            - You can show multiple items if needed, each on its own line.
+
+            Here is the current jewelry list. Use their IDs for the [SHOW_JEWELRY] tag.
+            ${JEWELRY_ITEMS.map(item => `- ID: ${item.id}, Name: ${item.name}, Description: ${item.description}, Price: ₹${item.price}`).join('\n')}
+            `
+        },
+    });
+};
+
+export const sendMessageToChat = (message: string) => {
+    if (!chat) {
+        initializeChat();
+    }
+    if (!chat) {
+        throw new Error("Chat could not be initialized.");
+    }
+    return chat.sendMessageStream({ message });
+};
+
+export const virtualTryOn = async (photo: string, jewelry: Jewelry, backgroundUrl: string): Promise<string> => {
+    try {
+        const userImagePart = fileToGenerativePart(photo);
+        const backgroundImagePart = await urlToGenerativePart(backgroundUrl);
+
+        const textPart = { text: `You are an expert photo editor. Your task is to take the person from the first image provided (user's photo) and place them into the scene from the second image provided (background). While doing this, you must also photorealistically add a piece of jewelry, a "${jewelry.name}", onto the person. Jewelry description: "${jewelry.description}". It is crucial to maintain the person's likeness, pose, and expression. The final image should be a seamless, high-quality composite of the person wearing the jewelry in the new background. Only output the final generated image.` };
+
+        const response = await ai.models.generateContent({
+            model: 'gemini-2.5-flash-image',
+            contents: { parts: [userImagePart, backgroundImagePart, textPart] },
+            config: {
+                responseModalities: [Modality.IMAGE, Modality.TEXT],
+            },
+        });
+
+        for (const part of response.candidates[0].content.parts) {
+            if (part.inlineData) {
+                return `data:${part.inlineData.mimeType};base64,${part.inlineData.data}`;
+            }
+        }
+        
+        throw new Error("No image was generated by the API.");
+    } catch (error) {
+        console.error("Error in virtualTryOn service:", error);
+        throw new Error("Failed to generate virtual try-on image.");
+    }
+};
+
+export const customizeJewelry = async (photo: string, jewelry: Jewelry, customization: { gemstone: string, metal: string, engraving: string }): Promise<string> => {
+    try {
+        const imagePart = fileToGenerativePart(photo);
+        
+        let prompt = `You are an expert photo editor. The user has provided an image of themselves wearing a "${jewelry.name}". Re-render this exact image, but modify the jewelry with the following customizations. Preserve the person's face, pose, likeness, outfit, and the background perfectly.`;
+        if (customization.gemstone) {
+            prompt += ` Change the primary gemstone to ${customization.gemstone}.`;
+        }
+        if (customization.metal) {
+            prompt += ` Change the metal type to ${customization.metal}.`;
+        }
+        if (customization.engraving) {
+            prompt += ` Add a delicate, realistic engraving of the text "${customization.engraving}" onto a visible surface of the jewelry.`;
+        }
+        prompt += ` The result should be a photorealistic image. Only output the final generated image.`;
+
+        const textPart = { text: prompt };
+
+        const response = await ai.models.generateContent({
+            model: 'gemini-2.5-flash-image',
+            contents: { parts: [imagePart, textPart] },
+            config: {
+                responseModalities: [Modality.IMAGE, Modality.TEXT],
+            },
+        });
+
+        for (const part of response.candidates[0].content.parts) {
+            if (part.inlineData) {
+                return `data:${part.inlineData.mimeType};base64,${part.inlineData.data}`;
+            }
+        }
+        
+        throw new Error("No image was generated for customization.");
+
+    } catch (error) {
+        console.error("Error in customizeJewelry service:", error);
+        throw new Error("Failed to customize the jewelry.");
+    }
+};
+
+export const generateFullLook = async (photo: string, jewelry: Jewelry): Promise<FullLookAnalysis> => {
+    try {
+        const imagePart = fileToGenerativePart(photo);
+        const textPart = { text: `Act as a world-class fashion stylist. Analyze the person in the image and the provided jewelry: a "${jewelry.name}" (${jewelry.description}). 
+        
+        Your task is two-fold:
+        1.  First, design a complete, stylish outfit that perfectly complements both the person and the jewelry. Describe this outfit in a single, engaging sentence.
+        2.  Second, generate a new, photorealistic image of the *same person* wearing both the new outfit you designed and the jewelry. It is absolutely crucial to preserve the person's original face, pose, and likeness exactly. The background should remain similar. The final output must be just the image and the text description of the outfit.
+        ` };
+
+        const response = await ai.models.generateContent({
+            model: 'gemini-2.5-flash-image',
+            contents: { parts: [imagePart, textPart] },
+            config: {
+                responseModalities: [Modality.IMAGE, Modality.TEXT],
+            },
+        });
+
+        let outfitDescription = "A stunning look curated by our AI stylist.";
+        let generatedImageUrl = "";
+
+        for (const part of response.candidates[0].content.parts) {
+            if (part.text) {
+                outfitDescription = part.text.trim();
+            } else if (part.inlineData) {
+                generatedImageUrl = `data:${part.inlineData.mimeType};base64,${part.inlineData.data}`;
+            }
+        }
+        
+        if (!generatedImageUrl) {
+             throw new Error("No image was generated by the API for the full look.");
+        }
+
+        return { outfitDescription, generatedImageUrl };
+
+    } catch (error) {
+        console.error("Error in generateFullLook service:", error);
+        throw new Error("Failed to generate a full look.");
+    }
+};
+
+export const getStyleRecommendations = async (answers: string[]): Promise<Recommendation[]> => {
+    const prompt = `Based on a user's style profile derived from these answers: "${answers.join(', ')}", please recommend exactly 3 pieces of jewelry from the following list.
+
+    Available Jewelry (use the id for your selection):
+    ${JEWELRY_ITEMS.map(item => `- id: ${item.id}, name: ${item.name}, description: ${item.description}`).join('\n')}
+
+    For each recommendation, provide a short, compelling reason (around 15-20 words) why it fits the user's style.`;
+
+    try {
+        const response = await ai.models.generateContent({
+            model: 'gemini-2.5-flash',
+            contents: prompt,
+            config: {
+                responseMimeType: 'application/json',
+                responseSchema: {
+                    type: Type.ARRAY,
+                    items: {
+                        type: Type.OBJECT,
+                        properties: {
+                            id: { type: Type.STRING, description: 'The ID of the recommended jewelry item from the provided list.' },
+                            reason: { type: Type.STRING, description: 'A short, compelling reason for the recommendation.' }
+                        },
+                        required: ['id', 'reason']
+                    }
+                }
+            }
+        });
+        
+        const resultText = response.text.trim();
+        const recommendations = JSON.parse(resultText) as {id: string; reason: string}[];
+
+        return recommendations.map(rec => {
+            const jewelry = JEWELRY_ITEMS.find(item => item.id === rec.id);
+            if (!jewelry) {
+                console.warn(`AI recommended a jewelry item with an unknown ID: ${rec.id}`);
+                return null;
+            }
+            return {
+                jewelry,
+                reason: rec.reason
+            };
+        }).filter((r): r is Recommendation => r !== null);
+    } catch (error) {
+        console.error("Error in getStyleRecommendations service:", error);
+        throw new Error("Failed to get style recommendations.");
+    }
+};
+
+export const getMoodRecommendations = async (photo: string): Promise<Recommendation[]> => {
+    try {
+        const imagePart = fileToGenerativePart(photo);
+        const prompt = `Analyze the facial expression of the person in this image to determine their mood (e.g., joyful, confident, contemplative, bold). Based on that mood, recommend exactly 3 pieces of jewelry from the following list that would complement or enhance this feeling.
+
+        Available Jewelry (use the id for your selection):
+        ${JEWELRY_ITEMS.map(item => `- id: ${item.id}, name: ${item.name}, description: ${item.description}`).join('\n')}
+
+        For each recommendation, provide a short, compelling reason (around 15-20 words) explaining how it connects to their perceived mood.`;
+
+        const response = await ai.models.generateContent({
+            model: 'gemini-2.5-flash',
+            contents: { parts: [imagePart, {text: prompt}] },
+            config: {
+                responseMimeType: 'application/json',
+                responseSchema: {
+                    type: Type.ARRAY,
+                    items: {
+                        type: Type.OBJECT,
+                        properties: {
+                            id: { type: Type.STRING, description: 'The ID of the recommended jewelry item from the provided list.' },
+                            reason: { type: Type.STRING, description: 'A short, compelling reason for the recommendation based on the user\'s mood.' }
+                        },
+                        required: ['id', 'reason']
+                    }
+                }
+            }
+        });
+
+        const resultText = response.text.trim();
+        const recommendations = JSON.parse(resultText) as {id: string; reason: string}[];
+
+        return recommendations.map(rec => {
+            const jewelry = JEWELRY_ITEMS.find(item => item.id === rec.id);
+            if (!jewelry) return null;
+            return { jewelry, reason: rec.reason };
+        }).filter((r): r is Recommendation => r !== null);
+    } catch (error) {
+        console.error("Error in getMoodRecommendations service:", error);
+        throw new Error("Failed to get mood-based recommendations.");
+    }
+};
